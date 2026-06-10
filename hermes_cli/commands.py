@@ -695,6 +695,31 @@ def _collect_gateway_skill_entries(
 # Platform-specific wrappers
 # ---------------------------------------------------------------------------
 
+def _menu_allowlist() -> set[str]:
+    """Return the sanitized set of command names allowed in the Telegram menu.
+
+    Reads the optional ``telegram.menu_commands`` list from config.yaml (which is
+    profile-scoped — each profile reads its own ~/.hermes/profiles/<name>/config.yaml).
+    When the key is absent or empty, returns an empty set meaning "no filter — show
+    everything" (preserves default behavior for every existing bot). Names are passed
+    through the same Telegram sanitizer so users can write ``new`` / ``cron`` etc.
+    """
+    try:
+        from hermes_cli.config import read_raw_config
+        cfg = read_raw_config()
+        raw = (cfg.get("telegram") or {}).get("menu_commands")
+    except Exception:
+        return set()
+    if not raw or not isinstance(raw, list):
+        return set()
+    out: set[str] = set()
+    for item in raw:
+        san = _sanitize_telegram_name(str(item))
+        if san:
+            out.add(san)
+    return out
+
+
 def telegram_menu_commands(max_commands: int = 100) -> tuple[list[tuple[str, str]], int]:
     """Return Telegram menu commands capped to the Bot API limit.
 
@@ -707,6 +732,10 @@ def telegram_menu_commands(max_commands: int = 100) -> tuple[list[tuple[str, str
     User-installed hub skills are excluded — accessible via /skills.
     Skills disabled for the ``"telegram"`` platform (via ``hermes skills
     config``) are excluded from the menu entirely.
+
+    When ``telegram.menu_commands`` is set in config.yaml, the final list is
+    filtered down to just those command names (profile-scoped) — used to focus a
+    dedicated bot on a small command set. Absent/empty ⇒ no filter (show all).
 
     Returns:
         (menu_commands, hidden_count) where hidden_count is the number of
@@ -726,6 +755,32 @@ def telegram_menu_commands(max_commands: int = 100) -> tuple[list[tuple[str, str
     )
     # Drop the cmd_key — Telegram only needs (name, desc) pairs.
     all_commands.extend((n, d) for n, d, _k in entries)
+
+    # User-defined quick commands (config.yaml ``quick_commands``) — surface them
+    # in the Telegram menu so they are tappable/autocompletable, not merely
+    # dispatchable when typed. Profile-scoped (read_raw_config reads the active
+    # profile's config), so profiles without quick_commands are unaffected.
+    try:
+        from hermes_cli.config import read_raw_config
+        qc = read_raw_config().get("quick_commands")
+        if isinstance(qc, dict):
+            existing = {n for n, _ in all_commands}
+            for qname, qmeta in qc.items():
+                if not isinstance(qname, str) or not isinstance(qmeta, dict):
+                    continue
+                tg = _sanitize_telegram_name(qname)
+                if tg and tg not in existing:
+                    desc = str(qmeta.get("description") or f"Run /{qname}")[:40]
+                    all_commands.append((tg, desc))
+                    existing.add(tg)
+    except Exception:
+        pass
+
+    # Optional profile-scoped allowlist: focus a dedicated bot on a few commands.
+    allow = _menu_allowlist()
+    if allow:
+        all_commands = [(n, d) for (n, d) in all_commands if n in allow]
+
     return all_commands[:max_commands], hidden_count
 
 
